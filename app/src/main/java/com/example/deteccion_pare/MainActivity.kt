@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -24,6 +26,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLEncoder
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 
 // ---------- Colores y datos de ejemplo ----------
 private val Verde = Color(0xFF1B7F4B)
@@ -244,7 +263,7 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
 @Composable
 fun MonitoreoScreen(ultimo: Evento, onSimular: () -> Unit) {
     val color = if (ultimo.seDetuvo) Verde else Rojo
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
         Card(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -269,13 +288,7 @@ fun MonitoreoScreen(ultimo: Evento, onSimular: () -> Unit) {
             DatoCard("Sensor touch", if (ultimo.seDetuvo) "Contacto" else "Sin contacto", "Línea de PARE", Modifier.weight(1f))
         }
 
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Dispositivo", fontSize = 12.sp)
-                Text("Arduino UNO R4 WiFi · IP [192.168.x.x]", fontWeight = FontWeight.Bold)
-                Text("Conectado · actualización cada 1 s", fontSize = 13.sp, color = Verde)
-            }
-        }
+        PlacaCard()
 
         Card(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(16.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -325,7 +338,7 @@ fun ControlScreen() {
     var respuesta by remember { mutableStateOf("Sin comandos enviados") }
     var confirmar by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Text("Estado actual del semáforo", fontSize = 12.sp)
@@ -422,17 +435,19 @@ fun HistorialScreen() {
 }
 
 // ---------- 5. Usuarios (solo administrador) ----------
-// Por ahora es solo el diseño: crear la cuenta de verdad se implementa en el siguiente paso.
 @Composable
 fun UsuariosScreen() {
+    val contexto = LocalContext.current
     var nombre by remember { mutableStateOf("") }
     var correo by remember { mutableStateOf("") }
     var clave by remember { mutableStateOf("") }
     var rolNuevo by remember { mutableStateOf("trabajador") }
     var aviso by remember { mutableStateOf<String?>(null) }
+    var avisoEsError by remember { mutableStateOf(false) }
+    var cargando by remember { mutableStateOf(false) }
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Card(Modifier.fillMaxWidth()) {
@@ -451,7 +466,7 @@ fun UsuariosScreen() {
                 )
                 OutlinedTextField(
                     value = clave, onValueChange = { clave = it },
-                    label = { Text("Contraseña temporal") }, singleLine = true,
+                    label = { Text("Contraseña temporal (mínimo 8 caracteres)") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth()
@@ -472,13 +487,272 @@ fun UsuariosScreen() {
                     else "El administrador tiene acceso total, incluida la creación de cuentas.",
                     fontSize = 13.sp
                 )
-                aviso?.let { Text(it, fontSize = 13.sp) }
+                aviso?.let { Text(it, fontSize = 14.sp, color = if (avisoEsError) Rojo else Verde) }
                 Button(
-                    onClick = { aviso = "Pendiente: la creación real de cuentas se implementa en el siguiente paso." },
+                    onClick = {
+                        val correoLimpio = correo.trim()
+                        val nombreLimpio = nombre.trim()
+                        when {
+                            nombreLimpio.isBlank() -> { aviso = "Ingresa el nombre."; avisoEsError = true }
+                            !android.util.Patterns.EMAIL_ADDRESS.matcher(correoLimpio).matches() ->
+                            { aviso = "Ingresa un correo válido."; avisoEsError = true }
+                            clave.length < 8 ->
+                            { aviso = "La contraseña debe tener al menos 8 caracteres."; avisoEsError = true }
+                            else -> {
+                                cargando = true
+                                aviso = null
+                                crearCuentaConRol(contexto, nombreLimpio, correoLimpio, clave, rolNuevo) { error ->
+                                    cargando = false
+                                    if (error == null) {
+                                        aviso = "Cuenta creada: $correoLimpio (${if (rolNuevo == "admin") "administrador" else "trabajador"})."
+                                        avisoEsError = false
+                                        nombre = ""; correo = ""; clave = ""
+                                    } else {
+                                        aviso = error
+                                        avisoEsError = true
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !cargando,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(12.dp)
-                ) { Text("Crear cuenta", fontSize = 16.sp) }
+                ) { Text(if (cargando) "Creando..." else "Crear cuenta", fontSize = 16.sp) }
             }
         }
+    }
+}
+
+// Crea el usuario en Firebase Authentication usando una segunda instancia de Firebase,
+// para que la sesión del administrador NO se cierre. Luego guarda su perfil (con el rol)
+// en Firestore: colección "usuarios", documento = UID.
+// onResultado recibe null si salió bien, o un texto con el error.||
+fun crearCuentaConRol(
+    context: Context,
+    nombre: String,
+    correo: String,
+    clave: String,
+    rol: String,
+    onResultado: (String?) -> Unit
+) {
+    val secundaria = try {
+        FirebaseApp.getInstance("secundaria")
+    } catch (e: IllegalStateException) {
+        FirebaseApp.initializeApp(context, FirebaseApp.getInstance().options, "secundaria")
+    }
+    val authSec = FirebaseAuth.getInstance(secundaria)
+
+    authSec.createUserWithEmailAndPassword(correo, clave)
+        .addOnSuccessListener { resultado ->
+            val uid = resultado.user?.uid
+            if (uid == null) {
+                authSec.signOut()
+                onResultado("No se pudo obtener el identificador de la cuenta.")
+                return@addOnSuccessListener
+            }
+            FirebaseFirestore.getInstance().collection("usuarios").document(uid)
+                .set(mapOf("correo" to correo, "nombre" to nombre, "rol" to rol))
+                .addOnSuccessListener {
+                    authSec.signOut()
+                    onResultado(null)
+                }
+                .addOnFailureListener { e ->
+                    android.util.Log.w("Usuarios", "No se pudo guardar el perfil", e)
+                    authSec.signOut()
+                    onResultado("La cuenta se creó, pero no se pudo guardar su perfil. Revisa tu conexión.")
+                }
+        }
+        .addOnFailureListener { e ->
+            android.util.Log.w("Usuarios", "No se pudo crear la cuenta", e)
+            onResultado(
+                when (e) {
+                    is FirebaseAuthUserCollisionException -> "Ese correo ya está registrado."
+                    is FirebaseAuthWeakPasswordException -> "La contraseña es muy débil."
+                    is FirebaseAuthInvalidCredentialsException -> "El correo no es válido."
+                    is FirebaseNetworkException -> "Sin conexión a internet."
+                    else -> "No se pudo crear la cuenta. Intenta de nuevo."
+                }
+            )
+        }
+}
+
+// =====================================================================
+// Conexión con la placa Arduino (HTTP por WiFi)
+// =====================================================================
+
+// Datos que entrega /estado
+data class EstadoPlaca(
+    val distanciaCM: Int,
+    val autoEnRango: Boolean,
+    val touch: Boolean,
+    val ultimoResultado: String,
+    val ultimaVelocidadCMS: Double,
+    val semaforo: String,
+    val idEvento: Long,
+    val bootId: Long,
+    val ultimoSimulado: Boolean
+)
+
+sealed class ResultadoPlaca<out T> {
+    data class Ok<T>(val datos: T) : ResultadoPlaca<T>()
+    data class Error(val mensaje: String) : ResultadoPlaca<Nothing>()
+}
+
+// Guarda la IP y el token de la placa en este teléfono
+class ConfigPlaca(context: Context) {
+    private val prefs = context.getSharedPreferences("placa", Context.MODE_PRIVATE)
+
+    var ip: String
+        get() = prefs.getString("ip", "") ?: ""
+        set(valor) { prefs.edit().putString("ip", valor).apply() }
+
+    var token: String
+        get() = prefs.getString("token", "") ?: ""
+        set(valor) { prefs.edit().putString("token", valor).apply() }
+}
+
+object PlacaClient {
+
+    suspend fun obtenerEstado(ip: String, token: String): ResultadoPlaca<EstadoPlaca> {
+        return when (val r = pedir(ip, token, "/estado")) {
+            is ResultadoPlaca.Error -> r
+            is ResultadoPlaca.Ok -> try {
+                val o = JSONObject(r.datos)
+                ResultadoPlaca.Ok(
+                    EstadoPlaca(
+                        distanciaCM = o.getInt("distanciaCM"),
+                        autoEnRango = o.getBoolean("autoEnRango"),
+                        touch = o.getBoolean("touch"),
+                        ultimoResultado = o.getString("ultimoResultado"),
+                        ultimaVelocidadCMS = o.getDouble("ultimaVelocidadCMS"),
+                        semaforo = o.optString("semaforo", "apagado"),
+                        idEvento = o.optLong("idEvento", 0),
+                        bootId = o.optLong("bootId", 0),
+                        ultimoSimulado = o.optBoolean("ultimoSimulado", false)
+                    )
+                )
+            } catch (e: JSONException) {
+                android.util.Log.w("Placa", "Respuesta inesperada", e)
+                ResultadoPlaca.Error("La placa respondió algo inesperado.")
+            }
+        }
+    }
+
+    // ruta, por ejemplo "/test/verde". Devuelve el texto de la respuesta.
+    suspend fun enviarComando(ip: String, token: String, ruta: String): ResultadoPlaca<String> =
+        pedir(ip, token, ruta)
+
+    private suspend fun pedir(ip: String, token: String, ruta: String): ResultadoPlaca<String> =
+        withContext(Dispatchers.IO) {
+            val host = ip.trim().removePrefix("http://").trimEnd('/')
+            if (host.isBlank()) return@withContext ResultadoPlaca.Error("Falta configurar la IP de la placa.")
+            if (token.isBlank()) return@withContext ResultadoPlaca.Error("Falta configurar el token de la placa.")
+
+            var conexion: HttpURLConnection? = null
+            try {
+                val url = URL("http://$host$ruta?t=${URLEncoder.encode(token, "UTF-8")}")
+                conexion = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 2500
+                    readTimeout = 3000
+                    requestMethod = "GET"
+                }
+                when (val codigo = conexion.responseCode) {
+                    200 -> ResultadoPlaca.Ok(conexion.inputStream.bufferedReader().use { it.readText() })
+                    401 -> ResultadoPlaca.Error("Token incorrecto.")
+                    else -> ResultadoPlaca.Error("La placa respondió con el código $codigo.")
+                }
+            } catch (e: SocketTimeoutException) {
+                ResultadoPlaca.Error("La placa no responde. Revisa la IP y que estés en su red WiFi.")
+            } catch (e: IOException) {
+                android.util.Log.w("Placa", "No se pudo conectar", e)
+                ResultadoPlaca.Error("No se pudo conectar con la placa.")
+            } finally {
+                conexion?.disconnect()
+            }
+        }
+}
+
+// Tarjeta del Monitoreo: configurar IP y token, y probar la conexión
+@Composable
+fun PlacaCard() {
+    val contexto = LocalContext.current
+    val config = remember { ConfigPlaca(contexto) }
+    var ip by remember { mutableStateOf(config.ip) }
+    var token by remember { mutableStateOf(config.token) }
+    var mostrarDialogo by remember { mutableStateOf(false) }
+    var mensaje by remember { mutableStateOf<String?>(null) }
+    var esError by remember { mutableStateOf(false) }
+    var probando by remember { mutableStateOf(false) }
+    val alcance = rememberCoroutineScope()
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Dispositivo", fontSize = 12.sp)
+            Text("Arduino UNO R4 WiFi", fontWeight = FontWeight.Bold)
+            Text(if (ip.isBlank()) "IP sin configurar" else "IP $ip", fontSize = 13.sp)
+            mensaje?.let { Text(it, fontSize = 13.sp, color = if (esError) Rojo else Verde) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { mostrarDialogo = true }) { Text("Configurar") }
+                Button(
+                    onClick = {
+                        probando = true
+                        mensaje = null
+                        alcance.launch {
+                            val r = PlacaClient.obtenerEstado(ip, token)
+                            probando = false
+                            when (r) {
+                                is ResultadoPlaca.Ok -> {
+                                    mensaje = "Conectado. Distancia: ${r.datos.distanciaCM} cm · Último resultado: ${r.datos.ultimoResultado}"
+                                    esError = false
+                                }
+                                is ResultadoPlaca.Error -> {
+                                    mensaje = r.mensaje
+                                    esError = true
+                                }
+                            }
+                        }
+                    },
+                    enabled = !probando
+                ) { Text(if (probando) "Probando..." else "Probar conexión") }
+            }
+        }
+    }
+
+    if (mostrarDialogo) {
+        var ipTemp by remember { mutableStateOf(ip) }
+        var tokenTemp by remember { mutableStateOf(token) }
+        AlertDialog(
+            onDismissRequest = { mostrarDialogo = false },
+            title = { Text("Conexión con la placa") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = ipTemp, onValueChange = { ipTemp = it },
+                        label = { Text("IP de la placa") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = tokenTemp, onValueChange = { tokenTemp = it },
+                        label = { Text("Token") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("La IP aparece en el Monitor Serie de la placa y cambia si se reinicia.", fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    ip = ipTemp.trim().removePrefix("http://").trimEnd('/')
+                    token = tokenTemp.trim()
+                    config.ip = ip
+                    config.token = token
+                    mensaje = null
+                    mostrarDialogo = false
+                }) { Text("Guardar") }
+            },
+            dismissButton = { TextButton(onClick = { mostrarDialogo = false }) { Text("Cancelar") } }
+        )
     }
 }

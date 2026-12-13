@@ -47,3 +47,4 @@ Android Studio · Kotlin · Jetpack Compose (Material 3) · Firebase Authenticat
 ## Seguridad (ISO 27400)
 
 Se documenta en `docs/AVANCES.md` a medida que se implementa: cifrado de credenciales (Firebase Auth), control de acceso por rol (reglas de Firestore) y conexiones seguras (TLS hacia Firebase).
+
