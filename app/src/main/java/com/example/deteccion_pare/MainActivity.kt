@@ -30,6 +30,7 @@ import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
@@ -58,7 +59,22 @@ private val eventosEjemplo = listOf(
     Evento("03/11 · 12:27", false, 18.1)
 )
 
+// Indica si la app está en pantalla, para no consultar la placa en segundo plano
+object EstadoApp {
+    @Volatile var visible = true
+}
+
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        EstadoApp.visible = true
+    }
+
+    override fun onStop() {
+        EstadoApp.visible = false
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -211,7 +227,26 @@ fun LoginScreen(onLogin: () -> Unit) {
 @Composable
 fun MainScreen(rol: String, onSalir: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
-    var ultimo by remember { mutableStateOf(eventosEjemplo.first()) }
+    val contexto = LocalContext.current
+    val configPlaca = remember { ConfigPlaca(contexto) }
+    var estadoPlaca by remember { mutableStateOf<EstadoPlaca?>(null) }
+    var errorPlaca by remember { mutableStateOf<String?>(null) }
+
+    // Consulta /estado cada segundo mientras la app está visible
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (EstadoApp.visible) {
+                when (val r = PlacaClient.obtenerEstado(configPlaca.ip, configPlaca.token)) {
+                    is ResultadoPlaca.Ok -> {
+                        estadoPlaca = r.datos
+                        errorPlaca = null
+                    }
+                    is ResultadoPlaca.Error -> errorPlaca = r.mensaje
+                }
+            }
+            delay(1000)
+        }
+    }
 
     // Control de acceso en la interfaz: solo el administrador ve la pestaña Usuarios.
     // (La protección real de los datos se hará con reglas de Firestore.)
@@ -245,11 +280,7 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                0 -> MonitoreoScreen(
-                    ultimo = ultimo,
-                    // Solo para la demo del mockup: alterna entre los dos resultados posibles
-                    onSimular = { ultimo = if (ultimo.seDetuvo) eventosEjemplo[0] else eventosEjemplo[1] }
-                )
+                0 -> MonitoreoScreen(estado = estadoPlaca, errorPlaca = errorPlaca)
                 1 -> ControlScreen()
                 2 -> HistorialScreen()
                 3 -> if (esAdmin) UsuariosScreen()
@@ -259,47 +290,87 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
     }
 }
 
-// ---------- 2. Monitoreo (datos en vivo) ----------
+// ---------- 2. Monitoreo (datos en vivo desde la placa) ----------
 @Composable
-fun MonitoreoScreen(ultimo: Evento, onSimular: () -> Unit) {
-    val color = if (ultimo.seDetuvo) Verde else Rojo
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+fun MonitoreoScreen(estado: EstadoPlaca?, errorPlaca: String?) {
+    val seDetuvo = estado?.ultimoResultado == "SE DETUVO"
+    val noSeDetuvo = estado?.ultimoResultado == "NO SE DETUVO"
+    val hayResultado = seDetuvo || noSeDetuvo
+    val colorResultado = when {
+        seDetuvo -> Verde
+        noSeDetuvo -> Rojo
+        else -> Color(0xFF4A5B6A)
+    }
+    val titulo = when {
+        seDetuvo -> "SE DETUVO"
+        noSeDetuvo -> "NO SE DETUVO"
+        else -> "SIN DATOS AÚN"
+    }
+    val (textoEstado, colorEstado) = when {
+        errorPlaca != null -> "Sin conexión" to Rojo
+        estado != null -> "Conectado" to Verde
+        else -> "Conectando..." to Color(0xFF4A5B6A)
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Estado de la placa", fontSize = 13.sp)
+            Text(textoEstado, color = colorEstado, fontWeight = FontWeight.Bold)
+        }
+
+        if (errorPlaca != null) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(errorPlaca, color = Rojo, fontWeight = FontWeight.Bold)
+                    Text("Revisa la IP y el token en la tarjeta Dispositivo, y que el teléfono esté en la misma red WiFi que la placa.", fontSize = 13.sp)
+                }
+            }
+        }
 
         Card(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Último resultado · hace 12 s", fontSize = 12.sp)
-                    Text(
-                        if (ultimo.seDetuvo) "SE DETUVO" else "NO SE DETUVO",
-                        color = color, fontSize = 26.sp, fontWeight = FontWeight.Bold
-                    )
-                    Text("Velocidad estimada: ${ultimo.velocidadCms} cm/s")
-                    Text(
-                        "Semáforo: ${if (ultimo.seDetuvo) "verde" else "rojo"} · Bocina: ${if (ultimo.seDetuvo) "apagada" else "activada"}",
-                        fontSize = 13.sp
-                    )
+                    Text("Último resultado", fontSize = 12.sp)
+                    Text(titulo, color = colorResultado, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    if (estado != null && hayResultado) {
+                        Text("Velocidad estimada: ${"%.1f".format(estado.ultimaVelocidadCMS)} cm/s")
+                    }
+                    if (estado != null) {
+                        Text("Semáforo: ${estado.semaforo}", fontSize = 13.sp)
+                    }
+                    if (estado != null && estado.ultimoSimulado && hayResultado) {
+                        Text("Resultado simulado (prueba)", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
-                Semaforo(rojo = !ultimo.seDetuvo, verde = ultimo.seDetuvo)
+                Semaforo(rojo = estado?.semaforo == "rojo", verde = estado?.semaforo == "verde")
             }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            DatoCard("Distancia (HC-SR04)", if (ultimo.seDetuvo) "6 cm" else "12 cm", "Auto en zona: Sí", Modifier.weight(1f))
-            DatoCard("Sensor touch", if (ultimo.seDetuvo) "Contacto" else "Sin contacto", "Línea de PARE", Modifier.weight(1f))
+            val valorDistancia = when {
+                estado == null -> "—"
+                estado.distanciaCM >= 999 -> "Sin lectura"
+                else -> "${estado.distanciaCM} cm"
+            }
+            val valorTouch = when {
+                estado == null -> "—"
+                estado.touch -> "Contacto"
+                else -> "Sin contacto"
+            }
+            DatoCard(
+                "Distancia (HC-SR04)", valorDistancia,
+                "Auto en zona: ${if (estado?.autoEnRango == true) "Sí" else "No"}",
+                Modifier.weight(1f)
+            )
+            DatoCard("Sensor touch", valorTouch, "Línea de PARE", Modifier.weight(1f))
         }
 
         PlacaCard()
 
-        Card(Modifier.fillMaxWidth()) {
-            Row(Modifier.padding(16.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("8 se detuvieron", color = Verde, fontWeight = FontWeight.Bold)
-                Text("3 infracciones", color = Rojo, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        OutlinedButton(onClick = onSimular, modifier = Modifier.fillMaxWidth()) {
-            Text("Simular otra lectura (solo mockup)")
-        }
+        Text("Los datos se actualizan cada segundo mientras la app está abierta.", fontSize = 12.sp)
     }
 }
 
@@ -527,7 +598,7 @@ fun UsuariosScreen() {
 // Crea el usuario en Firebase Authentication usando una segunda instancia de Firebase,
 // para que la sesión del administrador NO se cierre. Luego guarda su perfil (con el rol)
 // en Firestore: colección "usuarios", documento = UID.
-// onResultado recibe null si salió bien, o un texto con el error.||
+// onResultado recibe null si salió bien, o un texto con el error.
 fun crearCuentaConRol(
     context: Context,
     nombre: String,
