@@ -281,7 +281,7 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
                 0 -> MonitoreoScreen(estado = estadoPlaca, errorPlaca = errorPlaca)
-                1 -> ControlScreen()
+                1 -> ControlScreen(estado = estadoPlaca, errorPlaca = errorPlaca, esAdmin = esAdmin)
                 2 -> HistorialScreen()
                 3 -> if (esAdmin) UsuariosScreen()
                 else -> {}
@@ -402,64 +402,133 @@ private fun Luz(color: Color) {
     Box(Modifier.size(20.dp).background(color, CircleShape))
 }
 
-// ---------- 3. Control de dispositivo ----------
+// ---------- 3. Control de dispositivo (comandos reales a la placa) ----------
 @Composable
-fun ControlScreen() {
-    var estado by remember { mutableStateOf("Apagado") }
-    var respuesta by remember { mutableStateOf("Sin comandos enviados") }
-    var confirmar by remember { mutableStateOf(false) }
+fun ControlScreen(estado: EstadoPlaca?, errorPlaca: String?, esAdmin: Boolean) {
+    val contexto = LocalContext.current
+    val config = remember { ConfigPlaca(contexto) }
+    val alcance = rememberCoroutineScope()
+    var enviando by remember { mutableStateOf(false) }
+    var respuesta by remember { mutableStateOf<String?>(null) }
+    var respuestaEsError by remember { mutableStateOf(false) }
+    var confirmarRojo by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    // Envía una ruta a la placa y muestra su respuesta
+    fun enviar(ruta: String) {
+        enviando = true
+        respuesta = null
+        alcance.launch {
+            when (val r = PlacaClient.enviarComando(config.ip, config.token, ruta)) {
+                is ResultadoPlaca.Ok -> {
+                    val accion = try {
+                        JSONObject(r.datos).optString("accion", "")
+                    } catch (e: JSONException) {
+                        ""
+                    }
+                    respuesta = if (accion.isNotBlank()) "Acción confirmada: $accion" else "Comando enviado."
+                    respuestaEsError = false
+                }
+                is ResultadoPlaca.Error -> {
+                    respuesta = r.mensaje
+                    respuestaEsError = true
+                }
+            }
+            enviando = false
+        }
+    }
+
+    val textoSemaforo = when {
+        errorPlaca != null -> "Sin conexión"
+        estado == null -> "—"
+        estado.semaforo == "verde" -> "Verde"
+        estado.semaforo == "rojo" -> "Rojo"
+        else -> "Apagado"
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Text("Estado actual del semáforo", fontSize = 12.sp)
-                Text(estado, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("Modo prueba: no afecta el registro de infracciones", fontSize = 13.sp)
+                Text(
+                    textoSemaforo, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                    color = if (errorPlaca != null) Rojo else Color.Unspecified
+                )
+                Text("Se lee de la placa en vivo. Modo prueba: no afecta el registro de infracciones.", fontSize = 13.sp)
             }
         }
 
         Button(
-            onClick = {
-                estado = "Verde"; respuesta = "Acción confirmada: GET /test/verde"
-            },
+            onClick = { enviar("/test/verde") },
+            enabled = !enviando,
             colors = ButtonDefaults.buttonColors(containerColor = Verde),
             modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(12.dp)
         ) { Text("Semáforo en verde", fontSize = 16.sp) }
 
         Button(
-            onClick = { confirmar = true },
+            onClick = { confirmarRojo = true },
+            enabled = !enviando,
             colors = ButtonDefaults.buttonColors(containerColor = Rojo),
             modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(12.dp)
         ) { Text("Semáforo en rojo + bocina", fontSize = 16.sp) }
 
         OutlinedButton(
-            onClick = {
-                estado = "Apagado"; respuesta = "Acción confirmada: GET /test/apagar"
-            },
+            onClick = { enviar("/test/apagar") },
+            enabled = !enviando,
             modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(12.dp)
         ) { Text("Apagar todo", fontSize = 16.sp) }
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
-                Text("Respuesta del dispositivo", fontSize = 12.sp)
-                Text(respuesta)
+                Text("Respuesta de la placa", fontSize = 12.sp)
+                when {
+                    enviando -> Text("Enviando...")
+                    respuesta != null -> Text(respuesta ?: "", color = if (respuestaEsError) Rojo else Verde)
+                    else -> Text("Sin comandos enviados")
+                }
             }
         }
-        Text("Solo el rol Administrador puede enviar comandos.", fontSize = 13.sp)
+
+        if (esAdmin) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Pruebas sin sensores (solo administrador)", fontWeight = FontWeight.Bold)
+                    Text("Generan un resultado de prueba. En Monitoreo aparece marcado como simulado.", fontSize = 13.sp)
+                    OutlinedButton(
+                        onClick = { enviar("/test/evento/detuvo") },
+                        enabled = !enviando,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Simular: se detuvo") }
+                    OutlinedButton(
+                        onClick = { enviar("/test/evento/infraccion") },
+                        enabled = !enviando,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Simular: no se detuvo") }
+                }
+            }
+        }
+
+        Text(
+            if (esAdmin) "Rol Administrador: acceso total, incluida la creación de cuentas."
+            else "Rol Trabajador: monitorea y prueba el semáforo. No puede crear cuentas.",
+            fontSize = 13.sp
+        )
     }
 
-    if (confirmar) {
+    if (confirmarRojo) {
         AlertDialog(
-            onDismissRequest = { confirmar = false },
+            onDismissRequest = { confirmarRojo = false },
             title = { Text("Activar bocina") },
             text = { Text("Se encenderá el semáforo en rojo y sonará la bocina. ¿Continuar?") },
             confirmButton = {
                 TextButton(onClick = {
-                    estado = "Rojo + bocina"; respuesta = "Acción confirmada: GET /test/rojo"
-                    confirmar = false
+                    confirmarRojo = false
+                    enviar("/test/rojo")
                 }) { Text("Activar") }
             },
-            dismissButton = { TextButton(onClick = { confirmar = false }) { Text("Cancelar") } }
+            dismissButton = { TextButton(onClick = { confirmarRojo = false }) { Text("Cancelar") } }
         )
     }
 }
