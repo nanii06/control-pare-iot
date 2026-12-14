@@ -1,7 +1,8 @@
-// MOCKUP - App Control señal PARE (IoT)
-// Versión con login real (Firebase Authentication) y sin íconos en la barra inferior.
+// App Control señal PARE (IoT)
+// Versión con login real (Firebase Authentication) e historial en Cloud Firestore (solo sensores reales).
 package com.example.deteccion_pare
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -10,25 +11,30 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
-import android.content.Context
-import androidx.compose.ui.platform.LocalContext
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -40,24 +46,15 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
-import com.google.firebase.FirebaseNetworkException
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthUserCollisionException
-import com.google.firebase.auth.FirebaseAuthWeakPasswordException
+import java.text.SimpleDateFormat
+import java.util.Locale
 
-// ---------- Colores y datos de ejemplo ----------
+// ---------- Colores y modelos ----------
 private val Verde = Color(0xFF1B7F4B)
 private val Rojo = Color(0xFFB3261E)
 private val Azul = Color(0xFF1F5FBF)
 
 data class Evento(val fecha: String, val seDetuvo: Boolean, val velocidadCms: Double)
-
-private val eventosEjemplo = listOf(
-    Evento("03/11 · 12:36", false, 23.4),
-    Evento("03/11 · 12:34", true, 0.0),
-    Evento("03/11 · 12:31", true, 0.0),
-    Evento("03/11 · 12:27", false, 18.1)
-)
 
 // Indica si la app está en pantalla, para no consultar la placa en segundo plano
 object EstadoApp {
@@ -231,6 +228,8 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
     val configPlaca = remember { ConfigPlaca(contexto) }
     var estadoPlaca by remember { mutableStateOf<EstadoPlaca?>(null) }
     var errorPlaca by remember { mutableStateOf<String?>(null) }
+    var ultimoBootGuardado by remember { mutableStateOf(-1L) }
+    var ultimoIdGuardado by remember { mutableStateOf(-1L) }
 
     // Consulta /estado cada segundo mientras la app está visible
     LaunchedEffect(Unit) {
@@ -238,8 +237,18 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
             if (EstadoApp.visible) {
                 when (val r = PlacaClient.obtenerEstado(configPlaca.ip, configPlaca.token)) {
                     is ResultadoPlaca.Ok -> {
-                        estadoPlaca = r.datos
+                        val nuevoEstado = r.datos
+                        estadoPlaca = nuevoEstado
                         errorPlaca = null
+
+                        if (!nuevoEstado.ultimoSimulado &&
+                            nuevoEstado.idEvento > 0L &&
+                            (nuevoEstado.bootId != ultimoBootGuardado || nuevoEstado.idEvento != ultimoIdGuardado)
+                        ) {
+                            ultimoBootGuardado = nuevoEstado.bootId
+                            ultimoIdGuardado = nuevoEstado.idEvento
+                            guardarEventoEnFirestore(nuevoEstado)
+                        }
                     }
                     is ResultadoPlaca.Error -> errorPlaca = r.mensaje
                 }
@@ -248,8 +257,6 @@ fun MainScreen(rol: String, onSalir: () -> Unit) {
         }
     }
 
-    // Control de acceso en la interfaz: solo el administrador ve la pestaña Usuarios.
-    // (La protección real de los datos se hará con reglas de Firestore.)
     val esAdmin = rol == "admin"
     val pestanas = if (esAdmin) listOf("Monitoreo", "Control", "Historial", "Usuarios")
     else listOf("Monitoreo", "Control", "Historial")
@@ -413,7 +420,6 @@ fun ControlScreen(estado: EstadoPlaca?, errorPlaca: String?, esAdmin: Boolean) {
     var respuestaEsError by remember { mutableStateOf(false) }
     var confirmarRojo by remember { mutableStateOf(false) }
 
-    // Envía una ruta a la placa y muestra su respuesta
     fun enviar(ruta: String) {
         enviando = true
         respuesta = null
@@ -533,14 +539,46 @@ fun ControlScreen(estado: EstadoPlaca?, errorPlaca: String?, esAdmin: Boolean) {
     }
 }
 
-// ---------- 4. Historial ----------
+// ---------- 4. Historial (conectado en tiempo real a Cloud Firestore) ----------
 @Composable
 fun HistorialScreen() {
     var filtro by remember { mutableIntStateOf(0) } // 0 todos, 1 se detuvo, 2 no se detuvo
+    var eventos by remember { mutableStateOf<List<Evento>>(emptyList()) }
+    var cargando by remember { mutableStateOf(true) }
+
+    DisposableEffect(Unit) {
+        val db = FirebaseFirestore.getInstance()
+        val formatoFecha = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault())
+
+        val listener = db.collection("eventos")
+            .orderBy("fechaHora", Query.Direction.DESCENDING)
+            .addSnapshotListener { snapshots, error ->
+                cargando = false
+                if (error != null || snapshots == null) return@addSnapshotListener
+
+                eventos = snapshots.documents.map { doc ->
+                    val timestamp = doc.getTimestamp("fechaHora")
+                    val fechaTexto = timestamp?.toDate()?.let { formatoFecha.format(it) } ?: "Recién registrado"
+                    val seDetuvo = doc.getBoolean("seDetuvo") ?: false
+                    val velocidad = doc.getDouble("velocidadCms") ?: 0.0
+
+                    Evento(
+                        fecha = fechaTexto,
+                        seDetuvo = seDetuvo,
+                        velocidadCms = velocidad
+                    )
+                }
+            }
+
+        onDispose {
+            listener.remove()
+        }
+    }
+
     val lista = when (filtro) {
-        1 -> eventosEjemplo.filter { it.seDetuvo }
-        2 -> eventosEjemplo.filter { !it.seDetuvo }
-        else -> eventosEjemplo
+        1 -> eventos.filter { it.seDetuvo }
+        2 -> eventos.filter { !it.seDetuvo }
+        else -> eventos
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -550,23 +588,30 @@ fun HistorialScreen() {
             FilterChip(selected = filtro == 2, onClick = { filtro = 2 }, label = { Text("No se detuvo") })
         }
         Spacer(Modifier.height(12.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(lista) { e ->
-                Card(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.padding(16.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                if (e.seDetuvo) "SE DETUVO" else "NO SE DETUVO",
-                                color = if (e.seDetuvo) Verde else Rojo,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(e.fecha, fontSize = 13.sp)
+
+        when {
+            cargando -> Text("Cargando historial...")
+            lista.isEmpty() -> Text("Aún no hay registros en esta categoría.")
+            else -> {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(lista) { e ->
+                        Card(Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.padding(16.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        if (e.seDetuvo) "SE DETUVO" else "NO SE DETUVO",
+                                        color = if (e.seDetuvo) Verde else Rojo,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(e.fecha, fontSize = 13.sp)
+                                }
+                                Text("${e.velocidadCms} cm/s", fontWeight = FontWeight.Bold)
+                            }
                         }
-                        Text("${e.velocidadCms} cm/s", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -664,10 +709,6 @@ fun UsuariosScreen() {
     }
 }
 
-// Crea el usuario en Firebase Authentication usando una segunda instancia de Firebase,
-// para que la sesión del administrador NO se cierre. Luego guarda su perfil (con el rol)
-// en Firestore: colección "usuarios", documento = UID.
-// onResultado recibe null si salió bien, o un texto con el error.
 fun crearCuentaConRol(
     context: Context,
     nombre: String,
@@ -718,10 +759,44 @@ fun crearCuentaConRol(
 }
 
 // =====================================================================
+// Guardado de eventos reales en Cloud Firestore
+// =====================================================================
+
+fun guardarEventoEnFirestore(estado: EstadoPlaca) {
+    if (estado.idEvento <= 0L || estado.ultimoSimulado) return
+
+    val seDetuvo = when (estado.ultimoResultado) {
+        "SE DETUVO" -> true
+        "NO SE DETUVO" -> false
+        else -> return
+    }
+
+    val db = FirebaseFirestore.getInstance()
+    val docId = "${estado.bootId}_${estado.idEvento}"
+    val docRef = db.collection("eventos").document(docId)
+
+    docRef.get().addOnSuccessListener { snapshot ->
+        if (!snapshot.exists()) {
+            val uid = FirebaseAuth.getInstance().currentUser?.uid ?: ""
+            val datos = hashMapOf(
+                "bootId" to estado.bootId,
+                "idEvento" to estado.idEvento,
+                "seDetuvo" to seDetuvo,
+                "resultado" to estado.ultimoResultado,
+                "velocidadCms" to estado.ultimaVelocidadCMS,
+                "simulado" to false,
+                "fechaHora" to FieldValue.serverTimestamp(),
+                "registradoPorUid" to uid
+            )
+            docRef.set(datos)
+        }
+    }
+}
+
+// =====================================================================
 // Conexión con la placa Arduino (HTTP por WiFi)
 // =====================================================================
 
-// Datos que entrega /estado
 data class EstadoPlaca(
     val distanciaCM: Int,
     val autoEnRango: Boolean,
@@ -739,7 +814,6 @@ sealed class ResultadoPlaca<out T> {
     data class Error(val mensaje: String) : ResultadoPlaca<Nothing>()
 }
 
-// Guarda la IP y el token de la placa en este teléfono
 class ConfigPlaca(context: Context) {
     private val prefs = context.getSharedPreferences("placa", Context.MODE_PRIVATE)
 
@@ -779,7 +853,6 @@ object PlacaClient {
         }
     }
 
-    // ruta, por ejemplo "/test/verde". Devuelve el texto de la respuesta.
     suspend fun enviarComando(ip: String, token: String, ruta: String): ResultadoPlaca<String> =
         pedir(ip, token, ruta)
 
@@ -813,7 +886,6 @@ object PlacaClient {
         }
 }
 
-// Tarjeta del Monitoreo: configurar IP y token, y probar la conexión
 @Composable
 fun PlacaCard() {
     val contexto = LocalContext.current
